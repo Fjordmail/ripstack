@@ -17,8 +17,8 @@ use crate::cache::{self, Entry};
 use crate::error::ApiError;
 use crate::fields::Fields;
 use crate::inflight::KeyedLocks;
-use crate::time_zone;
 use crate::upstream;
+use crate::{reserved, time_zone};
 
 /// ipstack's bulk endpoint limit.
 pub const MAX_BULK_IPS: usize = 50;
@@ -42,6 +42,8 @@ pub enum Source {
     Miss,
     /// ipstack failed and at least one IP was answered from an expired entry.
     Stale,
+    /// Every IP is private or reserved, answered without cache or ipstack.
+    Local,
 }
 
 impl Source {
@@ -50,6 +52,7 @@ impl Source {
             Self::Hit => "HIT",
             Self::Miss => "MISS",
             Self::Stale => "STALE",
+            Self::Local => "LOCAL",
         }
     }
 
@@ -58,6 +61,7 @@ impl Source {
             "HIT" => Some(Self::Hit),
             "MISS" => Some(Self::Miss),
             "STALE" => Some(Self::Stale),
+            "LOCAL" => Some(Self::Local),
             _ => None,
         }
     }
@@ -94,12 +98,21 @@ impl Service {
     pub async fn resolve(&self, request: &Request<'_>) -> Result<(Vec<Value>, Source), ApiError> {
         // Deduplicate, keeping the caller's order.
         let mut seen = std::collections::HashSet::with_capacity(request.ips.len());
-        let unique: Vec<IpAddr> = request
+        let (local, unique): (Vec<IpAddr>, Vec<IpAddr>) = request
             .ips
             .iter()
             .copied()
             .filter(|ip| seen.insert(*ip))
-            .collect();
+            .partition(|ip| reserved::is_reserved(*ip));
+
+        let mut answers: HashMap<IpAddr, Value> = HashMap::with_capacity(seen.len());
+        // Private and reserved addresses never reach the cache or ipstack.
+        for ip in local {
+            answers.insert(ip, reserved::answer(ip, request.hostname, request.security));
+        }
+        if unique.is_empty() {
+            return Ok((self.finish(request, &answers), Source::Local));
+        }
 
         let mut cached = cache::get_many(&self.pool, &unique, request.language).await?;
         let fresh_after = time::OffsetDateTime::now_utc() - self.ttl;
@@ -112,7 +125,6 @@ impl Service {
             (!request.hostname || entry.has_hostname) && (!request.security || entry.has_security)
         };
 
-        let mut answers: HashMap<IpAddr, Value> = HashMap::with_capacity(unique.len());
         let mut misses = Vec::new();
         for ip in &unique {
             match cached.get(ip) {
@@ -212,8 +224,14 @@ impl Service {
             }
         }
 
+        Ok((self.finish(request, &answers), source))
+    }
+
+    /// The answers in request order, shaped for the request: modules it did
+    /// not ask for removed, current time recomputed, `fields` applied.
+    fn finish(&self, request: &Request<'_>, answers: &HashMap<IpAddr, Value>) -> Vec<Value> {
         let now = jiff::Timestamp::now();
-        let results = request
+        request
             .ips
             .iter()
             .map(|ip| {
@@ -229,8 +247,7 @@ impl Service {
                 time_zone::refresh(&mut value, now);
                 request.fields.apply(value)
             })
-            .collect();
-        Ok((results, source))
+            .collect()
     }
 }
 

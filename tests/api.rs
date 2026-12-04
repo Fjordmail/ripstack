@@ -143,9 +143,10 @@ async fn bulk_only_fetches_missing_ips(pool: PgPool) {
         .mount(&h.upstream)
         .await;
     Mock::given(method("GET"))
-        .and(path("/8.8.8.8,2001:db8::1"))
+        .and(path("/8.8.8.8,2606:4700:4700::1111"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!([geo("2001:db8::1"), geo("8.8.8.8")])),
+            ResponseTemplate::new(200)
+                .set_body_json(json!([geo("2606:4700:4700::1111"), geo("8.8.8.8")])),
         )
         .expect(1)
         .mount(&h.upstream)
@@ -157,7 +158,7 @@ async fn bulk_only_fetches_missing_ips(pool: PgPool) {
     let (status, cache, body) = get(
         &h.app,
         &format!(
-            "/8.8.8.8,1.1.1.1,2001:0db8::1,8.8.8.8?access_key={}&fields=ip",
+            "/8.8.8.8,1.1.1.1,2606:4700:4700:0::1111,8.8.8.8?access_key={}&fields=ip",
             h.token
         ),
     )
@@ -166,7 +167,7 @@ async fn bulk_only_fetches_missing_ips(pool: PgPool) {
     assert_eq!(cache.as_deref(), Some("MISS"));
     assert_eq!(
         body,
-        json!([{ "ip": "8.8.8.8" }, { "ip": "1.1.1.1" }, { "ip": "2001:db8::1" }, { "ip": "8.8.8.8" }])
+        json!([{ "ip": "8.8.8.8" }, { "ip": "1.1.1.1" }, { "ip": "2606:4700:4700::1111" }, { "ip": "8.8.8.8" }])
     );
 
     let (_, cache, body) = get(
@@ -291,8 +292,8 @@ async fn hides_upstream_credential_errors(pool: PgPool) {
 async fn check_uses_the_requester_ip(pool: PgPool) {
     let h = harness(pool, Duration::from_secs(3600), true).await;
     Mock::given(method("GET"))
-        .and(path("/203.0.113.9"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(geo("203.0.113.9")))
+        .and(path("/81.2.69.142"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(geo("81.2.69.142")))
         .expect(1)
         .mount(&h.upstream)
         .await;
@@ -301,11 +302,11 @@ async fn check_uses_the_requester_ip(pool: PgPool) {
     let (status, _, body) = get_with(
         &h.app,
         Request::get(format!("/check?access_key={}", h.token))
-            .header("x-forwarded-for", "203.0.113.9, 10.0.0.7"),
+            .header("x-forwarded-for", "81.2.69.142, 10.0.0.7"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["ip"], "203.0.113.9");
+    assert_eq!(body["ip"], "81.2.69.142");
 }
 
 #[sqlx::test]
@@ -443,4 +444,80 @@ async fn concurrent_overlapping_bulk_requests_fetch_each_ip_once(pool: PgPool) {
     let mut requested = requested.lock().unwrap().clone();
     requested.sort();
     assert_eq!(requested, ["1.1.1.1", "2.2.2.2", "3.3.3.3"]);
+}
+
+#[sqlx::test]
+async fn reserved_ips_never_reach_ipstack_or_the_cache(pool: PgPool) {
+    let h = harness(pool.clone(), Duration::from_secs(3600), true).await;
+    Mock::given(method("GET"))
+        .and(path("/1.1.1.1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(geo("1.1.1.1")))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    // Mixed with a public IP: only that one goes to ipstack.
+    let (status, cache, body) = get(
+        &h.app,
+        &format!(
+            "/10.0.0.1,1.1.1.1,::1,192.168.1.1?access_key={}&fields=ip,country_code,latitude",
+            h.token
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("MISS"));
+    assert_eq!(
+        body,
+        json!([
+            { "ip": "10.0.0.1", "country_code": null, "latitude": 0.0 },
+            { "ip": "1.1.1.1", "country_code": "US", "latitude": 34.0453 },
+            { "ip": "::1", "country_code": null, "latitude": 0.0 },
+            { "ip": "192.168.1.1", "country_code": null, "latitude": 0.0 },
+        ])
+    );
+
+    // Only reserved IPs: answered locally, nothing cached.
+    let (status, cache, body) = get(&h.app, &format!("/fe80::1?access_key={}", h.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("LOCAL"));
+    assert_eq!(body["type"], "ipv6");
+    assert_eq!(body["location"]["country_flag"], Value::Null);
+    assert!(body.get("hostname").is_none() && body.get("security").is_none());
+
+    let cached: Vec<String> = sqlx::query_scalar("SELECT ip FROM ip_cache")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cached, ["1.1.1.1"]);
+
+    // The requested modules are there, as nulls.
+    let (_, _, body) = get(
+        &h.app,
+        &format!("/10.0.0.1?access_key={}&hostname=1&security=1", h.token),
+    )
+    .await;
+    assert_eq!(body["hostname"], Value::Null);
+    assert_eq!(body["security"]["is_tor"], Value::Null);
+}
+
+#[sqlx::test]
+async fn check_from_a_private_address_is_answered_locally(pool: PgPool) {
+    let h = harness(pool, Duration::from_secs(3600), true).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&h.upstream)
+        .await;
+
+    // Behind a trusted proxy, from a client on the internal network.
+    let (status, cache, body) = get_with(
+        &h.app,
+        Request::get(format!("/check?access_key={}&fields=ip,type", h.token))
+            .header("x-forwarded-for", "172.20.1.5"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("LOCAL"));
+    assert_eq!(body, json!({ "ip": "172.20.1.5", "type": "ipv4" }));
 }

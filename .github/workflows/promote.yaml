@@ -69,7 +69,9 @@ jobs:
           cd dist
           gh release download "$CANDIDATE" --repo "$REPO"
           sha256sum --check --strict SHA256SUMS
+          # Against both the bundle published with the candidate and GitHub's copy.
           for archive in *.tar.gz; do
+            gh attestation verify "$archive" --repo "$REPO" --bundle ripstack.sigstore.json
             gh attestation verify "$archive" --repo "$REPO"
           done
 

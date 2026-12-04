@@ -207,16 +207,28 @@ jobs:
           pattern: ripstack-*
           merge-multiple: true
           path: dist
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+      # Signed build provenance for every archive in SHA256SUMS, stored by GitHub
+      # (gh attestation verify) and published as a Sigstore bundle, to verify
+      # without GitHub's API (gh attestation verify --bundle, or cosign).
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-checksums: dist/SHA256SUMS
       - name: Publish the release candidate
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.version.outputs.tag }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
-          (cd dist && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS)
+          cp "$BUNDLE" dist/ripstack.sigstore.json
+          # The bundle must verify before it is published.
+          for archive in dist/*.tar.gz; do
+            gh attestation verify "$archive" --repo "$REPO" --bundle dist/ripstack.sigstore.json
+          done
           gh release create "$TAG" dist/* \
             --repo "$REPO" \
             --target "$GITHUB_SHA" \
