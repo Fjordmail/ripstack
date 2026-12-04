@@ -1,0 +1,14 @@
+---
+extends: default
+
+rules:
+  line-length:
+    max: 120
+  comments:
+    min-spaces-from-content: 2
+  quoted-strings:
+    quote-type: single
+    required: only-when-needed
+  empty-values:
+    forbid-in-block-mappings: false
+    forbid-in-flow-mappings: true

@@ -1,0 +1,9 @@
+.*
+!.dockerignore
+!.github
+!.env.example
+!.envrc
+!.gitignore
+!.yamllint.yaml
+/target
+/result

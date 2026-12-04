@@ -1,0 +1,151 @@
+# ripstack
+
+A caching, drop-in replacement for the [ipstack](https://ipstack.com) API.
+
+> [!NOTE]
+> This project was created with [Claude](https://www.anthropic.com/claude).
+
+Internal services call ripstack exactly as they would call `api.ipstack.com`. ripstack answers from its PostgreSQL cache when it can and only spends an ipstack credit when it must.
+
+## Usage
+
+Point clients at ripstack instead of `https://api.ipstack.com` and give them a ripstack token (see [Tokens](#tokens)) instead of the ipstack access key:
+
+```sh
+curl "http://ripstack:8080/134.201.250.155?access_key=rps_…"
+curl "http://ripstack:8080/134.201.250.155,2001:db8::1?access_key=rps_…&fields=country_code,location.capital"
+curl -H "Authorization: Bearer rps_…" "http://ripstack:8080/check"
+```
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /{ip}` | Standard lookup, returns one object. |
+| `GET /{ip},{ip},…` | Bulk lookup (up to 50 IPs), returns an array in request order. |
+| `GET /check` | Looks up the requester's IP (see `TRUSTED_PROXIES`). |
+| `GET /healthz` | Returns `200` when the database is reachable. |
+
+Supported query parameters: `access_key`, `fields` (including `main` and dotted paths such as `location.capital`), `hostname`, `security`, `language` and `callback` (JSONP). The token may also be sent as `Authorization: Bearer <token>`.
+
+Each successful response carries an `X-Ripstack-Cache` header: `HIT` (everything came from the cache), `MISS` (ipstack was called) or `STALE` (ipstack failed and expired entries were served).
+
+### Differences from ipstack
+
+- `output=xml` is not supported and returns a `function_access_restricted` error.
+- `/check` resolves the requester's IP itself, because ipstack would only see ripstack's IP.
+- Errors use ipstack's envelope (`{"success": false, "error": {"code", "type", "info"}}`) with the HTTP statuses of ipstack's OpenAPI definition (`401` for token errors, `404` for unknown routes…). Invalid input gets a `400` (`invalid_ip_address`, `too_many_ips`, `invalid_language`, `invalid_callback`).
+- ipstack errors are relayed as they are, with a `502` status when ipstack answered `200`. When ipstack rejects ripstack's own access key, clients get `upstream_misconfigured` instead, so they don't think their token is wrong.
+
+### Command-line client
+
+The `ripstack` binary is also a client for a ripstack server, handy for looking up IPs from a terminal or a script. It prints the JSON answer on stdout (pipe it to `jq`), errors on stderr with a non-zero exit status, and sends the token in the `Authorization` header rather than the URL.
+
+```sh
+export RIPSTACK_URL=http://ripstack:8080 RIPSTACK_TOKEN=rps_…
+ripstack lookup 134.201.250.155
+ripstack lookup 1.1.1.1 8.8.8.8,2001:db8::1 --fields country_code,city
+ripstack lookup $(cat ips.txt) --compact      # more than 50 IPs are split into several bulk requests
+ripstack check --security --show-cache        # this machine's IP; "cache: HIT|MISS|STALE" on stderr
+```
+
+Options: `--fields`, `--hostname`, `--security`, `--language`, `--compact`, `--show-cache`, `--timeout` (`RIPSTACK_TIMEOUT`, `30s` by default). The client commands need no database.
+
+Instead of exporting variables, you can keep the settings in `$XDG_CONFIG_HOME/ripstack/env` (`~/.config/ripstack/env` by default), in `.env` format. Flags and environment variables take precedence over it, and only `RIPSTACK_URL`, `RIPSTACK_TOKEN` and `RIPSTACK_TIMEOUT` are read from it. The client warns when other users can read a file holding a token.
+
+```sh
+mkdir -p ~/.config/ripstack
+install -m 600 /dev/stdin ~/.config/ripstack/env <<'EOF'
+RIPSTACK_URL=http://ripstack:8080
+RIPSTACK_TOKEN=rps_…
+EOF
+```
+
+## How caching works
+
+- There is one cache entry per IP and language. ripstack always fetches the full object from ipstack and applies `fields` itself, so every `fields` variant shares one credit.
+- An entry fetched with `hostname=1` or `security=1` also answers requests without them (the extra modules are removed from the response). When an entry is refreshed, it keeps the modules it already had.
+- Entries are used for `CACHE_TTL` (30 days by default). After that, the next request refetches the entry.
+- If ipstack fails (unreachable, quota reached, 5xx…) and `SERVE_STALE_ON_ERROR` is on, expired entries are served rather than failing.
+- `time_zone.current_time`, `gmt_offset`, `code` and `is_daylight_saving` are recomputed from `time_zone.id` at serve time, so cached answers show the current time.
+- Bulk requests only send the IPs that missed the cache to ipstack.
+- Concurrent requests for the same uncached IP make a single ipstack call: the first one fetches it while the others wait for its answer. This holds within one ripstack process; with several replicas, each may still fetch the same IP once.
+
+## Configuration
+
+Settings come from environment variables (or the matching `--flags`, see `ripstack serve --help`). Durations are written like `10s`, `1h30m`, `30d` or `2 weeks` (days are 24 hours).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | (required) | PostgreSQL connection URL. |
+| `IPSTACK_ACCESS_KEY` | (required for `serve`) | Access key for the real ipstack API. |
+| `IPSTACK_BASE_URL` | `https://api.ipstack.com` | ipstack base URL (use `http://` on plans without HTTPS). |
+| `IPSTACK_TIMEOUT` | `10s` | Timeout for ipstack requests. |
+| `CACHE_TTL` | `30d` | How long a cached answer is used before ipstack is called again. |
+| `SERVE_STALE_ON_ERROR` | `true` | Serve expired entries when ipstack fails. |
+| `TRUSTED_PROXIES` | (none) | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` is trusted for `/check`. |
+| `LISTEN_ADDR` | `[::]:8080` | Address to listen on. |
+| `DATABASE_MAX_CONNECTIONS` | `10` | Size of the database connection pool. |
+| `MIGRATE_ON_START` | `true` | Apply pending migrations when `serve` starts. |
+| `LOG_FORMAT` | `text` | `text` or `json`. |
+| `RUST_LOG` | `info,sqlx=warn` | Log filter. |
+
+Access keys are never logged: request logs only contain the path.
+
+## Tokens
+
+```sh
+ripstack token create billing-service   # prints the token once; only its SHA-256 hash is stored
+ripstack token list                     # name, prefix, creation, last use, revocation
+ripstack token revoke billing-service   # rejected from now on, kept for the record
+ripstack token delete billing-service
+```
+
+The `token` and `cache` commands apply pending migrations first, so they work on a new database before the server has ever started.
+
+## Cache maintenance
+
+```sh
+ripstack cache stats
+ripstack cache purge --older-than 90d
+ripstack cache purge --ip 1.2.3.4
+ripstack cache purge --all
+```
+
+Expired entries are kept on purpose: they are the fallback when ipstack fails. Purge old ones from time to time if the table grows too much.
+
+## Running
+
+The container image runs `ripstack serve` by default; other commands work the same way (`docker run … ripstack token create billing-service`).
+
+```sh
+docker build -t ripstack .
+docker run --rm -p 8080:8080 -e DATABASE_URL=… -e IPSTACK_ACCESS_KEY=… ripstack
+```
+
+## Development
+
+With Nix and direnv, `direnv allow` loads the dev shell from `flake.nix` and the variables from `.env` (copy `.env.example`). Without direnv, use `nix develop`.
+
+```sh
+docker compose up -d --wait   # local PostgreSQL on 127.0.0.1:5432
+cargo run -- serve
+cargo clippy --all-targets -- -D warnings
+cargo test                    # end-to-end tests need DATABASE_URL; each test gets its own database
+yamllint --strict .
+cargo deny check              # advisories, licenses, bans (deny.toml)
+```
+
+Outgoing TLS (ipstack, and PostgreSQL when it uses TLS) goes through rustls with aws-lc-rs as the only crypto provider, which prefers post-quantum key exchange (X25519MLKEM768). `deny.toml` bans ring and OpenSSL.
+
+### CI and releases
+
+- **CI** (`.github/workflows/ci.yaml`) runs on pull requests, the merge queue and `master`: `fmt`, `clippy`, `test` (with PostgreSQL), `yamllint`, `deny` and, for pull requests, `docker`, which builds the image and runs `.github/smoke-test.sh` against it.
+- **Release** (`.github/workflows/release.yaml`) builds, smoke tests and pushes `ghcr.io/fjordmail/ripstack` on every push to `master` (`edge`, `sha-…`) and on `v*` tags (`1.2.3`, `1.2`), with provenance and an SBOM. `ripstack --version` shows the commit it was built from.
+- **Renovate** (`renovate.json5`) keeps crates, images, actions and `flake.lock` up to date, and merges everything but majors once the checks pass.
+
+### Repository settings
+
+The rulesets in `.github/rulesets/` protect the repository. On `master`: signed, linear history, pull requests with resolved conversations, and the six CI checks; repository admins may bypass it through pull requests only. `v*` tags cannot be moved or deleted.
+
+## License
+
+[MIT](LICENSE)

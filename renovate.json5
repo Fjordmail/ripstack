@@ -1,0 +1,120 @@
+// Renovate configuration: https://docs.renovatebot.com/configuration-options/
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // Keep GitHub Actions pinned by commit SHA, with the version as comment.
+    "helpers:pinGitHubActionDigests",
+    // Pin every container image by digest, CI services included.
+    "docker:pinDigests",
+  ],
+
+  timezone: "Europe/Oslo",
+  // Nightly, for updates and for merging them.
+  schedule: ["* 0-5 * * *"],
+  automergeSchedule: ["* 0-5 * * *"],
+  prHourlyLimit: 0,
+  prConcurrentLimit: 10,
+
+  // Everything but majors merges itself once the required checks pass
+  // (GitHub auto-merge, squash, so commits stay signed and linear).
+  automerge: true,
+  platformAutomerge: true,
+  automergeStrategy: "squash",
+  // Let fresh releases settle before they are proposed (yanks, takedowns).
+  minimumReleaseAge: "3 days",
+
+  semanticCommits: "enabled",
+  // Weekly refresh of Cargo.lock and flake.lock.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["* 0-5 * * 1"],
+  },
+  // The Nix manager is opt-in: it keeps flake.lock (nixpkgs) up to date.
+  nix: {
+    enabled: true,
+  },
+  // Security fixes for GitHub's Dependabot alerts (alerts on; Dependabot's own PRs off).
+  vulnerabilityAlerts: {
+    labels: ["security"],
+    schedule: ["at any time"],
+    minimumReleaseAge: null,
+  },
+
+  packageRules: [
+    {
+      description: "Majors are reviewed by hand.",
+      matchUpdateTypes: ["major"],
+      automerge: false,
+      labels: ["major"],
+    },
+    {
+      description: "In Cargo, a 0.x minor bump (0.8 -> 0.9) is semver-incompatible: treat it as a major.",
+      matchManagers: ["cargo"],
+      matchCurrentVersion: "<1.0.0",
+      matchUpdateTypes: ["minor"],
+      automerge: false,
+      labels: ["major"],
+    },
+    {
+      description: "The development database stays on Postgres 18 (digest, minor and patch updates); a new major is a manual decision.",
+      matchPackageNames: ["postgres"],
+      matchUpdateTypes: ["major"],
+      enabled: false,
+    },
+    {
+      description: "Raise Cargo.toml requirements, not only Cargo.lock.",
+      matchManagers: ["cargo"],
+      rangeStrategy: "bump",
+    },
+    {
+      groupName: "Rust crates (non-major)",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      matchCurrentVersion: ">=1.0.0",
+    },
+    {
+      groupName: "Rust crates (0.x patch)",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["patch"],
+      matchCurrentVersion: "<1.0.0",
+    },
+    {
+      groupName: "GitHub Actions",
+      matchManagers: ["github-actions"],
+      matchDepTypes: ["action"],
+      matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
+    },
+    {
+      description: "The Rust image of the Dockerfile and CI's toolchain move together.",
+      groupName: "Container images",
+      matchDatasources: ["docker"],
+      matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
+    },
+  ],
+
+  customManagers: [
+    {
+      description: "CI's Rust toolchain: the same version as the Dockerfile's rust image.",
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
+      matchStrings: ["RUST_TOOLCHAIN: (?<currentValue>[\\d.]+)"],
+      depNameTemplate: "rust",
+      datasourceTemplate: "docker",
+    },
+    {
+      description: "yamllint version run by CI through pipx.",
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
+      matchStrings: ["pipx run (?<depName>yamllint)==(?<currentValue>[\\d.]+)"],
+      datasourceTemplate: "pypi",
+    },
+    {
+      description: "cargo-chef, installed in the Dockerfile.",
+      customType: "regex",
+      managerFilePatterns: ["/^Dockerfile$/"],
+      matchStrings: ["cargo install (?<depName>cargo-chef)@(?<currentValue>[\\d.]+)"],
+      datasourceTemplate: "crate",
+    },
+  ],
+}

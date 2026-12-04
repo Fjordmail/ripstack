@@ -1,0 +1,7 @@
+# Allow-list: only what the image build copies.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!migrations/
