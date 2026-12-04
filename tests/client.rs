@@ -143,7 +143,7 @@ async fn lookup_splits_long_lists_into_bulk_requests(pool: PgPool) {
     let url = serve(&h).await;
 
     // 60 IPs, more than the 50 a bulk request allows, given as arguments and with commas.
-    let ips: Vec<String> = (1..=60).map(|i| format!("192.0.2.{i}")).collect();
+    let ips: Vec<String> = (1..=60).map(|i| format!("1.1.1.{i}")).collect();
     let mut args = vec!["lookup", "--fields", "ip"];
     let joined = ips[..10].join(",");
     args.push(&joined);
@@ -164,7 +164,8 @@ async fn check_looks_up_the_requester(pool: PgPool) {
 
     let output = ripstack(&url, &h.token, &["check", "--fields", "ip"]).await;
     assert!(output.status.success(), "{}", stderr(&output));
-    // The test app sees every request as coming from 10.1.2.3.
+    // The test app sees every request as coming from 10.1.2.3, a private
+    // address: answered locally.
     assert_eq!(stdout_json(&output), json!({ "ip": "10.1.2.3" }));
 }
 

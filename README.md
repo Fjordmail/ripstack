@@ -26,7 +26,7 @@ curl -H "Authorization: Bearer rps_…" "http://ripstack:8080/check"
 
 Supported query parameters: `access_key`, `fields` (including `main` and dotted paths such as `location.capital`), `hostname`, `security`, `language` and `callback` (JSONP). The token may also be sent as `Authorization: Bearer <token>`.
 
-Each successful response carries an `X-Ripstack-Cache` header: `HIT` (everything came from the cache), `MISS` (ipstack was called) or `STALE` (ipstack failed and expired entries were served).
+Each successful response carries an `X-Ripstack-Cache` header: `HIT` (everything came from the cache), `MISS` (ipstack was called), `STALE` (ipstack failed and expired entries were served) or `LOCAL` (every IP was private or reserved, see below).
 
 ### Differences from ipstack
 
@@ -67,6 +67,7 @@ EOF
 - If ipstack fails (unreachable, quota reached, 5xx…) and `SERVE_STALE_ON_ERROR` is on, expired entries are served rather than failing.
 - `time_zone.current_time`, `gmt_offset`, `code` and `is_daylight_saving` are recomputed from `time_zone.id` at serve time, so cached answers show the current time.
 - Bulk requests only send the IPs that missed the cache to ipstack.
+- Private and reserved addresses (`10/8`, `127/8`, `192.168/16`, carrier-grade NAT, link-local, documentation, multicast, IPv6 unique local and link-local…, see [`src/reserved.rs`](src/reserved.rs)) never reach ipstack or the cache: ipstack cannot locate them, so asking would only spend a credit and tell a third party about the internal network. They are answered locally, the way ipstack answers them (`ip` and `type` set, everything else `null`, latitude and longitude `0.0`). Addresses that embed a public IPv4 address (NAT64 `64:ff9b::/96`, 6to4, Teredo) go to ipstack as usual.
 - Concurrent requests for the same uncached IP make a single ipstack call: the first one fetches it while the others wait for its answer. This holds within one ripstack process; with several replicas, each may still fetch the same IP once.
 
 ## Configuration
@@ -124,6 +125,8 @@ tar -xzf "ripstack-$target.tar.gz"
 install -m 755 "ripstack-$target/ripstack" ~/.local/bin/
 ```
 
+Each release also has `SHA256SUMS` and `ripstack.sigstore.json`, the signed build provenance of every archive as a Sigstore bundle. It lets you check an archive without GitHub's API: `gh attestation verify "ripstack-$target.tar.gz" --repo Fjordmail/ripstack --bundle ripstack.sigstore.json` (or `cosign verify-blob-attestation`).
+
 Release candidates are on the [releases page](https://github.com/Fjordmail/ripstack/releases) too, marked as pre-releases. The macOS binaries are not notarized: Gatekeeper may block one downloaded with a browser, but not with `curl`.
 
 ## Running
@@ -153,7 +156,7 @@ Outgoing TLS (ipstack, and PostgreSQL when it uses TLS) goes through rustls with
 ### CI and releases
 
 - **CI** (`.github/workflows/ci.yaml`) runs on pull requests, the merge queue and `master`: `fmt`, `clippy`, `test` (with PostgreSQL), `yamllint`, `deny` and, for pull requests, `docker`, which builds the image and runs `.github/smoke-test.sh` against it.
-- **Release** (`.github/workflows/release.yaml`) publishes a release candidate for every push to `master`: `v<version>-rc.<n>`, where the version comes from `Cargo.toml`. A candidate is a GitHub pre-release with static binaries for Linux (x86-64 and arm64, musl) and macOS (Apple silicon and Intel), their `SHA256SUMS` and build provenance attestations, plus the image `ghcr.io/fjordmail/ripstack:<version>-rc.<n>` (also tagged `edge` and `sha-…`), smoke tested before it is pushed. Pushes that arrive while a release is running may be folded into the next candidate.
+- **Release** (`.github/workflows/release.yaml`) publishes a release candidate for every push to `master`: `v<version>-rc.<n>`, where the version comes from `Cargo.toml`. A candidate is a GitHub pre-release with static binaries for Linux (x86-64 and arm64, musl) and macOS (Apple silicon and Intel), their `SHA256SUMS` and build provenance attestations (also published as `ripstack.sigstore.json`), plus the image `ghcr.io/fjordmail/ripstack:<version>-rc.<n>` (also tagged `edge` and `sha-…`), smoke tested before it is pushed. Pushes that arrive while a release is running may be folded into the next candidate.
 - **Promote** (`.github/workflows/promote.yaml`, run by hand from the Actions tab, or `gh workflow run promote.yaml -f candidate=v0.1.0-rc.3`; the latest candidate by default) turns a candidate into the release `v<version>` without rebuilding: it checks the candidate's checksums and attestations, tags its image `<version>`, `<major>.<minor>` and `latest`, and publishes the same binaries on the same commit. `ripstack --version` shows the version and commit, never the `-rc` suffix, so the bits are the same before and after. Then bump the version in `Cargo.toml`: until then, pushes to `master` publish no new candidates.
 - **Renovate** (`renovate.json5`) keeps crates, images, actions and `flake.lock` up to date, and merges everything but majors once the checks pass.
 

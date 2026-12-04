@@ -10,6 +10,7 @@ pub mod error;
 pub mod fields;
 pub mod inflight;
 pub mod lookup;
+pub mod reserved;
 pub mod server;
 pub mod time_zone;
 pub mod tokens;

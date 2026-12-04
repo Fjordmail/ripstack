@@ -135,13 +135,17 @@ impl Client {
     }
 }
 
-/// The overall source of several answers: any `STALE` wins, then any `MISS`.
+/// The overall source of several answers: any `STALE` wins, then any `MISS`,
+/// then any `HIT`; `LOCAL` only when every answer was local.
 fn combine(a: Option<Source>, b: Option<Source>) -> Option<Source> {
-    match (a, b) {
-        (Some(Source::Stale), _) | (_, Some(Source::Stale)) => Some(Source::Stale),
-        (Some(Source::Miss), _) | (_, Some(Source::Miss)) => Some(Source::Miss),
-        (a, b) => a.or(b),
-    }
+    let rank = |source: Option<Source>| match source {
+        None => 0,
+        Some(Source::Local) => 1,
+        Some(Source::Hit) => 2,
+        Some(Source::Miss) => 3,
+        Some(Source::Stale) => 4,
+    };
+    if rank(a) >= rank(b) { a } else { b }
 }
 
 #[cfg(test)]
@@ -156,5 +160,8 @@ mod tests {
         assert_eq!(combine(Some(Hit), Some(Miss)), Some(Miss));
         assert_eq!(combine(Some(Stale), Some(Miss)), Some(Stale));
         assert_eq!(combine(Some(Miss), Some(Stale)), Some(Stale));
+        assert_eq!(combine(Some(Local), Some(Local)), Some(Local));
+        assert_eq!(combine(Some(Local), Some(Hit)), Some(Hit));
+        assert_eq!(combine(Some(Miss), Some(Local)), Some(Miss));
     }
 }
