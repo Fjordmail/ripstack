@@ -171,56 +171,63 @@ impl Service {
                 security,
             };
 
-            match self.upstream.lookup(&misses, options).await {
-                Ok(fetched) => {
-                    source = Source::Miss;
-                    for ip in &misses {
-                        let Some(response) = fetched.get(ip) else {
-                            tracing::error!(%ip, "ipstack did not return a result for this IP");
-                            return Err(ApiError::upstream_unavailable());
-                        };
-                        cache::put(
-                            &self.pool,
-                            *ip,
-                            request.language,
-                            hostname,
-                            security,
-                            response,
-                        )
-                        .await?;
-                        answers.insert(*ip, response.clone());
-                    }
-                    tracing::info!(count = misses.len(), "fetched from ipstack");
+            let fetched = self.upstream.lookup(&misses, options).await;
+            // Cache every answer, even when others failed: their credits are spent.
+            for ip in &misses {
+                if let Some(response) = fetched.results.get(ip) {
+                    cache::put(
+                        &self.pool,
+                        *ip,
+                        request.language,
+                        hostname,
+                        security,
+                        response,
+                    )
+                    .await?;
+                    answers.insert(*ip, response.clone());
                 }
-                Err(error) => {
-                    let error = match error {
-                        upstream::Error::Api(error) => {
-                            tracing::error!(body = %error.body, "ipstack returned an error");
-                            // Our own ipstack key being rejected is not the client's fault.
-                            match error.code() {
-                                Some(101 | 102 | 107) => ApiError::upstream_misconfigured(),
-                                _ => error,
-                            }
-                        }
-                        upstream::Error::Unavailable(reason) => {
-                            tracing::error!(reason, "ipstack is unavailable");
-                            ApiError::upstream_unavailable()
-                        }
-                    };
-                    if !self.serve_stale || is_client_error(&error) {
-                        return Err(error);
-                    }
-                    for ip in &misses {
-                        match cached.get(ip) {
-                            Some(entry) if covers(entry) => {
-                                answers.insert(*ip, entry.response.clone());
-                            }
-                            _ => return Err(error),
+            }
+            let missing: Vec<IpAddr> = misses
+                .iter()
+                .copied()
+                .filter(|ip| !answers.contains_key(ip))
+                .collect();
+            if missing.len() < misses.len() {
+                source = Source::Miss;
+                tracing::info!(count = misses.len() - missing.len(), "fetched from ipstack");
+            }
+            if !missing.is_empty() {
+                let error = match fetched.error {
+                    Some(upstream::Error::Api(error)) => {
+                        tracing::error!(body = %error.body, "ipstack returned an error");
+                        // Our own ipstack key being rejected is not the client's fault.
+                        match error.code() {
+                            Some(101 | 102 | 107) => ApiError::upstream_misconfigured(),
+                            _ => error,
                         }
                     }
-                    source = Source::Stale;
-                    tracing::warn!(count = misses.len(), "served stale entries");
+                    Some(upstream::Error::Unavailable(reason)) => {
+                        tracing::error!(reason, "ipstack is unavailable");
+                        ApiError::upstream_unavailable()
+                    }
+                    None => {
+                        tracing::error!(?missing, "ipstack did not return a result for these IPs");
+                        ApiError::upstream_unavailable()
+                    }
+                };
+                if !self.serve_stale || is_client_error(&error) {
+                    return Err(error);
                 }
+                for ip in &missing {
+                    match cached.get(ip) {
+                        Some(entry) if covers(entry) => {
+                            answers.insert(*ip, entry.response.clone());
+                        }
+                        _ => return Err(error),
+                    }
+                }
+                source = Source::Stale;
+                tracing::warn!(count = missing.len(), "served stale entries");
             }
         }
 

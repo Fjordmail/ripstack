@@ -521,3 +521,102 @@ async fn check_from_a_private_address_is_answered_locally(pool: PgPool) {
     assert_eq!(cache.as_deref(), Some("LOCAL"));
     assert_eq!(body, json!({ "ip": "172.20.1.5", "type": "ipv4" }));
 }
+
+/// What ipstack answers (HTTP 403) when the plan has no bulk endpoint.
+fn bulk_refusal() -> ResponseTemplate {
+    ResponseTemplate::new(403).set_body_json(json!({
+        "success": false,
+        "error": {
+            "code": 303,
+            "type": "batch_not_supported_on_plan",
+            "info": "The Bulk Lookup Endpoint is not supported on the current subscription plan",
+        },
+    }))
+}
+
+#[sqlx::test]
+async fn looks_up_one_by_one_when_the_plan_refuses_bulk(pool: PgPool) {
+    let h = harness(pool, Duration::from_secs(3600), true).await;
+    // Refused once, then not tried again (checked when the mock server drops).
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(","))
+        .respond_with(bulk_refusal())
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .respond_with(Recorder(Arc::clone(&requested)))
+        .mount(&h.upstream)
+        .await;
+
+    let (status, cache, body) = get(
+        &h.app,
+        &format!("/8.8.8.8,1.1.1.1,9.9.9.9?access_key={}&fields=ip", h.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cache.as_deref(), Some("MISS"));
+    assert_eq!(
+        body,
+        json!([{ "ip": "8.8.8.8" }, { "ip": "1.1.1.1" }, { "ip": "9.9.9.9" }])
+    );
+
+    // The refusal is remembered: straight to one by one.
+    let (status, _, body) = get(
+        &h.app,
+        &format!("/8.8.4.4,1.0.0.1?access_key={}&fields=ip", h.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([{ "ip": "8.8.4.4" }, { "ip": "1.0.0.1" }]));
+
+    let mut requested = requested.lock().unwrap().clone();
+    requested.sort();
+    assert_eq!(
+        requested,
+        ["1.0.0.1", "1.1.1.1", "8.8.4.4", "8.8.8.8", "9.9.9.9"]
+    );
+}
+
+#[sqlx::test]
+async fn keeps_the_answers_of_a_partly_failed_lookup(pool: PgPool) {
+    let h = harness(pool.clone(), Duration::from_secs(3600), true).await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(","))
+        .respond_with(bulk_refusal())
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/9.9.9.9"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream trouble"))
+        .with_priority(1)
+        .mount(&h.upstream)
+        .await;
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .respond_with(Recorder(Arc::clone(&requested)))
+        .mount(&h.upstream)
+        .await;
+
+    // 9.9.9.9 fails and has no stale entry: the request fails...
+    let (status, _, body) = get(
+        &h.app,
+        &format!("/8.8.8.8,1.1.1.1,9.9.9.9?access_key={}", h.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["type"], "upstream_unavailable");
+
+    // ...but the two credits spent on the others are not lost.
+    let mut cached: Vec<String> = sqlx::query_scalar("SELECT ip FROM ip_cache")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    cached.sort();
+    assert_eq!(cached, ["1.1.1.1", "8.8.8.8"]);
+    let (status, cache, _) = get(&h.app, &format!("/8.8.8.8,1.1.1.1?access_key={}", h.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("HIT"));
+    assert_eq!(requested.lock().unwrap().len(), 2);
+}

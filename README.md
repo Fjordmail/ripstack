@@ -66,7 +66,7 @@ EOF
 - Entries are used for `CACHE_TTL` (30 days by default). After that, the next request refetches the entry.
 - If ipstack fails (unreachable, quota reached, 5xx…) and `SERVE_STALE_ON_ERROR` is on, expired entries are served rather than failing.
 - `time_zone.current_time`, `gmt_offset`, `code` and `is_daylight_saving` are recomputed from `time_zone.id` at serve time, so cached answers show the current time.
-- Bulk requests only send the IPs that missed the cache to ipstack.
+- Bulk requests only send the IPs that missed the cache to ipstack. If the ipstack plan has no bulk endpoint (`batch_not_supported_on_plan`), ripstack looks them up one by one instead, `IPSTACK_CONCURRENCY` at a time, and tries bulk again an hour later, in case the plan changed. A refused bulk request costs no credit. When some of those lookups fail, the answers that did arrive are cached all the same.
 - Private and reserved addresses (`10/8`, `127/8`, `192.168/16`, carrier-grade NAT, link-local, documentation, multicast, IPv6 unique local and link-local…, see [`src/reserved.rs`](src/reserved.rs)) never reach ipstack or the cache: ipstack cannot locate them, so asking would only spend a credit and tell a third party about the internal network. They are answered locally, the way ipstack answers them (`ip` and `type` set, everything else `null`, latitude and longitude `0.0`). Addresses that embed a public IPv4 address (NAT64 `64:ff9b::/96`, 6to4, Teredo) go to ipstack as usual.
 - Concurrent requests for the same uncached IP make a single ipstack call: the first one fetches it while the others wait for its answer. This holds within one ripstack process; with several replicas, each may still fetch the same IP once.
 
@@ -80,6 +80,8 @@ Settings come from environment variables (or the matching `--flags`, see `ripsta
 | `IPSTACK_ACCESS_KEY` | (required for `serve`) | Access key for the real ipstack API. |
 | `IPSTACK_BASE_URL` | `https://api.ipstack.com` | ipstack base URL (use `http://` on plans without HTTPS). |
 | `IPSTACK_TIMEOUT` | `10s` | Timeout for ipstack requests. |
+| `IPSTACK_BULK` | `auto` | `auto`: use ipstack's bulk endpoint until the plan refuses it; `never`: always look up IPs one by one. |
+| `IPSTACK_CONCURRENCY` | `4` | How many IPs are looked up at the same time when not in bulk. |
 | `CACHE_TTL` | `30d` | How long a cached answer is used before ipstack is called again. |
 | `SERVE_STALE_ON_ERROR` | `true` | Serve expired entries when ipstack fails. |
 | `TRUSTED_PROXIES` | (none) | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` is trusted for `/check`. |

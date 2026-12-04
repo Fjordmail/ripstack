@@ -85,6 +85,15 @@ struct ServeArgs {
     #[arg(long, env = "IPSTACK_TIMEOUT", default_value = "10s", value_parser = crate::duration::parse)]
     ipstack_timeout: Duration,
 
+    /// Use ipstack's bulk endpoint for several IPs: `auto` until the plan refuses it
+    /// (then one by one, trying bulk again an hour later), or `never`.
+    #[arg(long, env = "IPSTACK_BULK", value_enum, default_value_t = upstream::BulkMode::Auto)]
+    ipstack_bulk: upstream::BulkMode,
+
+    /// How many IPs are looked up at the same time when not in bulk.
+    #[arg(long, env = "IPSTACK_CONCURRENCY", default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
+    ipstack_concurrency: u16,
+
     /// How long a cached answer is used before ipstack is asked again.
     #[arg(long, env = "CACHE_TTL", default_value = "30d", value_parser = crate::duration::parse)]
     cache_ttl: Duration,
@@ -329,7 +338,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         &args.ipstack_base_url,
         args.ipstack_access_key,
         args.ipstack_timeout,
-    )?;
+    )?
+    .with_bulk(args.ipstack_bulk)
+    .with_concurrency(args.ipstack_concurrency.into());
     let lookup = lookup::Service::new(
         pool.clone(),
         upstream,
