@@ -1,0 +1,111 @@
+---
+# Promotes a release candidate (published by the Release workflow) to the
+# release: the same commit, image and binaries, nothing rebuilt.
+name: Promote
+
+'on':
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Release candidate to promote, e.g. v0.1.0-rc.3 (the latest one when empty)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/fjordmail/ripstack
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check the candidate
+        id: candidate
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          if [ -z "$CANDIDATE" ]; then
+            CANDIDATE=$(gh release list --repo "$REPO" --exclude-drafts --limit 100 \
+              --json tagName,isPrerelease --jq '[.[] | select(.isPrerelease)][0].tagName // empty')
+          fi
+          if ! [[ "$CANDIDATE" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.[0-9]+$ ]]; then
+            echo "::error::Not a release candidate: '$CANDIDATE' (expected vX.Y.Z-rc.N)"
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          if [ "$(gh release view "$CANDIDATE" --repo "$REPO" --json isPrerelease --jq .isPrerelease)" != true ]; then
+            echo "::error::$CANDIDATE is not a published release candidate"
+            exit 1
+          fi
+          if gh api "repos/$REPO/git/ref/tags/v$version" --silent 2>/dev/null; then
+            echo "::error::v$version is already released"
+            exit 1
+          fi
+          {
+            echo "candidate=$CANDIDATE"
+            echo "version=$version"
+            echo "minor=${version%.*}"
+            echo "sha=$(gh api "repos/$REPO/commits/$CANDIDATE" --jq .sha)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Promoting $CANDIDATE to v$version" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download and verify the candidate's binaries
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.candidate }}
+        run: |
+          mkdir dist
+          cd dist
+          gh release download "$CANDIDATE" --repo "$REPO"
+          sha256sum --check --strict SHA256SUMS
+          for archive in *.tar.gz; do
+            gh attestation verify "$archive" --repo "$REPO"
+          done
+
+      # Before the GitHub release, which marks the promotion as done: a failed
+      # run can be started again.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Tag the candidate's image
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.candidate }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          MINOR: ${{ steps.candidate.outputs.minor }}
+        run: |
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:$MINOR" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE:${CANDIDATE#v}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.candidate.outputs.version }}
+          SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          previous=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 1 \
+            --json tagName --jq '.[0].tagName // empty')
+          gh release create "v$VERSION" dist/* \
+            --repo "$REPO" \
+            --target "$SHA" \
+            --title "v$VERSION" \
+            --latest \
+            --generate-notes \
+            ${previous:+--notes-start-tag "$previous"}
+          echo "Released v$VERSION: bump the version in Cargo.toml for the next candidates." >> "$GITHUB_STEP_SUMMARY"

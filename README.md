@@ -112,6 +112,20 @@ ripstack cache purge --all
 
 Expired entries are kept on purpose: they are the fallback when ipstack fails. Purge old ones from time to time if the table grows too much.
 
+## Installing the binary
+
+Each release has static binaries for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`, handy for the [command-line client](#command-line-client):
+
+```sh
+target=x86_64-unknown-linux-musl
+curl -fsSLO "https://github.com/Fjordmail/ripstack/releases/latest/download/ripstack-$target.tar.gz"
+gh attestation verify "ripstack-$target.tar.gz" --repo Fjordmail/ripstack   # built by this repository's workflow
+tar -xzf "ripstack-$target.tar.gz"
+install -m 755 "ripstack-$target/ripstack" ~/.local/bin/
+```
+
+Release candidates are on the [releases page](https://github.com/Fjordmail/ripstack/releases) too, marked as pre-releases. The macOS binaries are not notarized: Gatekeeper may block one downloaded with a browser, but not with `curl`.
+
 ## Running
 
 The container image runs `ripstack serve` by default; other commands work the same way (`docker run … ripstack token create billing-service`).
@@ -139,7 +153,8 @@ Outgoing TLS (ipstack, and PostgreSQL when it uses TLS) goes through rustls with
 ### CI and releases
 
 - **CI** (`.github/workflows/ci.yaml`) runs on pull requests, the merge queue and `master`: `fmt`, `clippy`, `test` (with PostgreSQL), `yamllint`, `deny` and, for pull requests, `docker`, which builds the image and runs `.github/smoke-test.sh` against it.
-- **Release** (`.github/workflows/release.yaml`) builds, smoke tests and pushes `ghcr.io/fjordmail/ripstack` on every push to `master` (`edge`, `sha-…`) and on `v*` tags (`1.2.3`, `1.2`), with provenance and an SBOM. `ripstack --version` shows the commit it was built from.
+- **Release** (`.github/workflows/release.yaml`) publishes a release candidate for every push to `master`: `v<version>-rc.<n>`, where the version comes from `Cargo.toml`. A candidate is a GitHub pre-release with static binaries for Linux (x86-64 and arm64, musl) and macOS (Apple silicon and Intel), their `SHA256SUMS` and build provenance attestations, plus the image `ghcr.io/fjordmail/ripstack:<version>-rc.<n>` (also tagged `edge` and `sha-…`), smoke tested before it is pushed. Pushes that arrive while a release is running may be folded into the next candidate.
+- **Promote** (`.github/workflows/promote.yaml`, run by hand from the Actions tab, or `gh workflow run promote.yaml -f candidate=v0.1.0-rc.3`; the latest candidate by default) turns a candidate into the release `v<version>` without rebuilding: it checks the candidate's checksums and attestations, tags its image `<version>`, `<major>.<minor>` and `latest`, and publishes the same binaries on the same commit. `ripstack --version` shows the version and commit, never the `-rc` suffix, so the bits are the same before and after. Then bump the version in `Cargo.toml`: until then, pushes to `master` publish no new candidates.
 - **Renovate** (`renovate.json5`) keeps crates, images, actions and `flake.lock` up to date, and merges everything but majors once the checks pass.
 
 ### Repository settings
