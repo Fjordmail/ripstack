@@ -11,7 +11,7 @@
 # The dependencies are built in a layer of their own (cargo-chef), which the CI's layer
 # cache keeps until Cargo.lock or the manifest changes. Cache mounts would not survive
 # between CI runs.
-FROM rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS chef
+FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS chef
 RUN cargo install cargo-chef@0.1.78 --locked
 WORKDIR /src
 
