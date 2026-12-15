@@ -10,9 +10,9 @@
   ],
 
   timezone: "Europe/Oslo",
-  // Nightly, for updates and for merging them.
-  schedule: ["* 0-5 * * *"],
-  automergeSchedule: ["* 0-5 * * *"],
+  // No time window: Renovate only acts when the hosted app runs it, at times of its
+  // choosing, and a nightly window went unmet for days. minimumReleaseAge, grouping
+  // and the required checks keep updates calm and safe.
   prHourlyLimit: 0,
   prConcurrentLimit: 10,
 
@@ -28,7 +28,8 @@
   // Weekly refresh of Cargo.lock and flake.lock.
   lockFileMaintenance: {
     enabled: true,
-    schedule: ["* 0-5 * * 1"],
+    // All of Monday, for the same reason.
+    schedule: ["* * * * 1"],
   },
   // The Nix manager is opt-in: it keeps flake.lock (nixpkgs) up to date.
   nix: {
