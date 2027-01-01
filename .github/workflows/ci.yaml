@@ -17,7 +17,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Same toolchain as the Dockerfile's build image; Renovate updates both together.
-  RUST_TOOLCHAIN: 1.100.1
+  RUST_TOOLCHAIN: 1.101.0
 
 # The job names are the required status checks of .github/rulesets/default-branch.json.
 jobs:
